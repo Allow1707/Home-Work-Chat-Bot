@@ -2,15 +2,16 @@ import os
 import logging
 import sqlite3
 import pytz
-from datetime import datetime, date, timedelta, time as dtime
 
+from datetime import datetime, date, timedelta, time as dtime
+from logging.handlers import RotatingFileHandler
 from telegram import (
     Update,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     MessageEntity
 )
-from telegram.error import TimedOut, NetworkError, TelegramError
+from telegram.error import TimedOut, NetworkError, TelegramError, BadRequest
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -31,22 +32,57 @@ DB_PATH = os.getenv("DB_PATH") or "reminders.db"
 ADMIN_IDS_RAW = os.getenv("ADMIN_IDS", "").strip()
 ADMIN_IDS = {s.strip() for s in ADMIN_IDS_RAW.split(",") if s.strip()}
 
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO,
+# --- ЛОГИРОВАНИЕ ---
+
+LOG_FILE = os.getenv("LOG_FILE", "bot.log")
+LOG_MAX_BYTES = int(os.getenv("LOG_MAX_BYTES", 5 * 1024 * 1024))  # 5 МБ по умолчанию
+LOG_BACKUP_COUNT = int(os.getenv("LOG_BACKUP_COUNT", 5))  # до 5 файлов: bot.log.1 и т.д.
+
+formatter = logging.Formatter(
+    "%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
 )
-logger = logging.getLogger(__name__)
+
+# Ротация файла логов
+file_handler = RotatingFileHandler(
+    LOG_FILE,
+    maxBytes=LOG_MAX_BYTES,
+    backupCount=LOG_BACKUP_COUNT,
+    encoding="utf-8",
+)
+file_handler.setFormatter(formatter)
+file_handler.setLevel(logging.INFO)
+
+# Корневой логгер: WARNING+ (для сторонних библиотек)
+root_logger = logging.getLogger()
+root_logger.setLevel(logging.WARNING)
+root_logger.addHandler(file_handler)
+
+# Наш логгер бота
+logger = logging.getLogger("homework_bot")
+logger.setLevel(logging.INFO)
+logger.propagate = False  # чтобы не дублировать записи через root
+logger.addHandler(file_handler)
+
+
+def short_text(text: str, max_len: int = 120) -> str:
+    """Урезаем текст для логов, убираем переносы строк."""
+    if not text:
+        return ""
+    one_line = " ".join(text.split())
+    return one_line if len(one_line) <= max_len else one_line[: max_len - 3] + "..."
+
 
 TEST_INTERVAL_MINUTES = 3
 
 WEEKDAYS_MAP = {
-    "mon": 0,
-    "tue": 1,
-    "wed": 2,
-    "thu": 3,
-    "fri": 4,
-    "sat": 5,
-    "sun": 6,
+    "sun": 0,
+    "mon": 1,
+    "tue": 2,
+    "wed": 3,
+    "thu": 4,
+    "fri": 5,
+    "sat": 6,
 }
 
 # --- Состояния для "ручного" FSM в админке ---
@@ -204,12 +240,6 @@ def schedule_task_from_row(application: Application, row: tuple) -> None:
             data={"message": message, "task_id": task_id},
             name=f"task_{task_id}",
         )
-        logger.info(
-            "Scheduled TEST task %s every %d min for chat %s",
-            task_id,
-            TEST_INTERVAL_MINUTES,
-            chat_id,
-        )
         return
 
     # Обычные режимы (daily и дни недели)
@@ -282,6 +312,15 @@ async def send_scheduled_message(context: ContextTypes.DEFAULT_TYPE) -> None:
     # Пытаемся отправить основное сообщение по расписанию
     try:
         await context.bot.send_message(chat_id=chat_id, text=message)
+
+        chat_name = get_chat_title(chat_id)
+        logger.info(
+            "Message sent | task_id=%s | chat_id=%s | chat=%s | text=%s",
+            task_id,
+            chat_id,
+            chat_name,
+            short_text(message),
+        )
     except (TimedOut, NetworkError) as e:
         logger.warning(
             "TimedOut/NetworkError for task %s to chat %s: %s. Will schedule retries "
@@ -334,6 +373,7 @@ async def send_scheduled_message(context: ContextTypes.DEFAULT_TYPE) -> None:
             e,
         )
 
+
 async def retry_send_message(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Повторные попытки отправки сообщения каждые N минут, пока не получится или задача не истечёт."""
     job = context.job
@@ -381,7 +421,16 @@ async def retry_send_message(context: ContextTypes.DEFAULT_TYPE) -> None:
     # Пытаемся отправить ещё раз
     try:
         await context.bot.send_message(chat_id=chat_id, text=message)
-        logger.info("Retry succeeded: task %s to chat %s", task_id, chat_id)
+
+        chat_name = get_chat_title(chat_id)
+        logger.info(
+            "Retry message sent | task_id=%s | chat_id=%s | chat=%s | text=%s",
+            task_id,
+            chat_id,
+            chat_name,
+            short_text(message),
+        )
+
         # Успешно отправили — больше не ретраим
         job.schedule_removal()
     except (TimedOut, NetworkError) as e:
@@ -441,6 +490,20 @@ async def send_admin_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             "Админ-меню:", reply_markup=admin_main_keyboard()
         )
+
+
+async def safe_edit_message_text(query, text: str, **kwargs):
+    """
+    Безопасно редактируем сообщение.
+    Игнорируем ошибку 'Message is not modified', остальные пробрасываем.
+    """
+    try:
+        await query.edit_message_text(text, **kwargs)
+    except BadRequest as e:
+        if "Message is not modified" in str(e):
+            # Просто игнорируем — ничего менять не нужно
+            return
+        raise
 
 
 # ====================== /start ======================
@@ -526,7 +589,8 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("⬅️ Назад", callback_data="admin:menu")]
         )
 
-        await query.edit_message_text(
+        await safe_edit_message_text(
+            query,
             "Выбери чат, для которого создать задачу:",
             reply_markup=InlineKeyboardMarkup(keyboard),
         )
@@ -564,8 +628,10 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Введите текст сообщения, которое будет отправляться:"
         )
 
+
     elif data == "admin:list":
-        # Показать список всех задач
+
+        # Показать список всех задач, отсортированных по названию чата (без учёта регистра)
         conn = get_db_connection()
         c = conn.cursor()
         c.execute(
@@ -574,52 +640,82 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                    c.title
             FROM tasks t
             LEFT JOIN chats c ON t.chat_id = c.chat_id
-            ORDER BY t.chat_id, t.id
+            ORDER BY LOWER(COALESCE(c.title, '')), t.chat_id, t.id
             """
         )
         rows = c.fetchall()
         conn.close()
 
         if not rows:
-            await query.edit_message_text(
-                "Задач пока нет.", reply_markup=admin_main_keyboard()
+            await safe_edit_message_text(
+                query,
+                "Задач пока нет.",
+                reply_markup=admin_main_keyboard(),
             )
             return
 
+        # Группируем задачи по чатам
         lines = []
+        current_chat_id = None
+        current_chat_name = None
+
         for task_id, chat_id, time_str, period, end_date_str, message, active, title in rows:
             chat_name = title or str(chat_id)
             status = "🟢" if active else "⚪️"
             period_h = period_to_human(period)
             short_msg = message if len(message) <= 60 else message[:57] + "..."
+
+            # Новый чат — добавляем заголовок
+            if chat_id != current_chat_id:
+                current_chat_id = chat_id
+                current_chat_name = chat_name
+                lines.append(f"💬 Чат: {current_chat_name}\n")
+
+            # Строка с задачей
             lines.append(
-                f"{status} {chat_name}\n"
-                f"  Сообщение: {short_msg}\n"
-                f"  Время: {time_str}\n"
-                f"  Дни: {period_h}\n"
-                f"  До: {end_date_str}\n"
-                f"  ID задачи: {task_id}\n"
+
+                f"  {status} ID {task_id}\n"
+                f"    Время: {time_str}\n"
+                f"    Дни: {period_h}\n"
+                f"    До: {end_date_str}\n"
+                f"    Сообщение: {short_msg}\n"
             )
 
-        text = "📋 Все задачи:\n\n" + "\n".join(lines)
-        if len(text) > 4000:
-            # Грубый сплит
+        # Склеиваем и, если нужно, режем на части до лимита TG
+        header = "📋 Все задачи по чатам:\n\n"
+        text_full = header + "\n".join(lines)
+        if len(text_full) <= 4000:
+            await safe_edit_message_text(
+                query,
+                text_full,
+                reply_markup=admin_main_keyboard(),
+            )
+
+        else:
+            # Грубый сплит по чатьям / строкам
             chunks = []
-            current = ""
+            current = header
             for line in lines:
                 if len(current) + len(line) + 1 > 3800:
                     chunks.append(current)
                     current = ""
                 current += line + "\n"
+
             if current:
                 chunks.append(current)
-            await query.edit_message_text("📋 Все задачи (часть 1):\n\n" + chunks[0])
-            for i, chunk in enumerate(chunks[1:], start=2):
-                await query.message.reply_text(f"📋 Все задачи (часть {i}):\n\n{chunk}")
-        else:
-            await query.edit_message_text(
-                text, reply_markup=admin_main_keyboard()
+
+            # Первую часть редактируем в это же сообщение
+            await safe_edit_message_text(
+                query,
+                chunks[0],
+                reply_markup=admin_main_keyboard(),
             )
+
+            # Остальные — отдельными сообщениями
+            for i, chunk in enumerate(chunks[1:], start=2):
+                await query.message.reply_text(
+                    f"📋 Все задачи (часть {i}):\n\n{chunk}"
+                )
 
     elif data == "admin:delete":
         # Показать список задач в виде кнопок для удаления
@@ -637,8 +733,10 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         conn.close()
 
         if not rows:
-            await query.edit_message_text(
-                "Удалять нечего — задач нет.", reply_markup=admin_main_keyboard()
+            await safe_edit_message_text(
+                query,
+                "Удалять нечего — задач нет.",
+                reply_markup=admin_main_keyboard()
             )
             return
 
@@ -653,9 +751,10 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         keyboard.append([InlineKeyboardButton("⬅️ Назад", callback_data="admin:menu")])
 
-        await query.edit_message_text(
+        await safe_edit_message_text(
+            query,
             "Выбери задачу, которую хочешь удалить:",
-            reply_markup=InlineKeyboardMarkup(keyboard),
+            reply_markup=InlineKeyboardMarkup(keyboard)
         )
 
     elif data.startswith("admin:del_select:"):
@@ -705,8 +804,11 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ]
         ]
 
-        await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
-
+        await safe_edit_message_text(
+            query,
+            text,
+            reply_markup=InlineKeyboardMarkup(keyboard),
+        )
     elif data.startswith("admin:del_confirm:"):
         try:
             task_id = int(data.split(":")[2])
@@ -724,24 +826,34 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         remove_task_from_jobs(context.application, task_id)
 
         if deleted:
-            await query.edit_message_text(
-                f"🗑 Задача {task_id} удалена.", reply_markup=admin_main_keyboard()
+            await safe_edit_message_text(
+                query,
+                f"🗑 Задача {task_id} удалена.",
+                reply_markup=admin_main_keyboard(),
             )
         else:
-            await query.edit_message_text(
-                "Задача не найдена или уже удалена.", reply_markup=admin_main_keyboard()
+            await safe_edit_message_text(
+                query,
+                f"Задача не найдена или уже удалена.",
+                reply_markup=admin_main_keyboard(),
             )
 
     elif data == "admin:del_cancel":
-        await query.edit_message_text(
-            "Удаление отменено.", reply_markup=admin_main_keyboard()
+        await safe_edit_message_text(
+            query,
+            f"Удаление отменено.",
+            reply_markup=admin_main_keyboard(),
         )
 
     elif data == "admin:menu":
         await send_admin_menu(update, context)
 
     else:
-        await query.edit_message_text("Неизвестное действие.", reply_markup=admin_main_keyboard())
+        await safe_edit_message_text(
+            query,
+            f"Неизвестное действие.",
+            reply_markup=admin_main_keyboard(),
+        )
 
 
 # ====================== АДМИН: ТЕКСТОВЫЕ ШАГИ (TIME / MESSAGE / END_DATE) ======================
@@ -864,6 +976,17 @@ async def admin_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
         chat_title = get_chat_title(chat_id)
         period_h = period_to_human(period)
 
+        logger.info(
+            "New task created | id=%s | chat_id=%s | chat=%s | time=%s | period=%s | end_date=%s | text=%s",
+            task_id,
+            chat_id,
+            chat_title,
+            time_str,
+            period_h,
+            end_date_str,
+            short_text(message),
+        )
+
         await update.message.reply_text(
             "✅ Задача создана.\n\n"
             f"Чат: {chat_title}\n"
@@ -884,15 +1007,12 @@ async def admin_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 async def add_task_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Старый формат /add_task для чата (без админки)."""
-    save_chat_info(update.effective_chat)
-
-    if is_admin_chat(update):
-        # В админке пусть пользуются кнопками
-        await update.message.reply_text(
-            "В админке задачи лучше создавать через кнопки 😊",
-            reply_markup=admin_main_keyboard(),
-        )
+    # Разрешаем только в ЛИЧКЕ с админом
+    if not is_admin_chat(update) or not check_admin(update):
+        await update.message.reply_text("Эта команда доступна только админу в личном чате с ботом.")
         return
+
+    save_chat_info(update.effective_chat)
 
     if len(context.args) < 4:
         await update.message.reply_text(
@@ -949,6 +1069,20 @@ async def add_task_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         (task_id, chat_id, time_str, period, end_date_str, message, 1),
     )
 
+    chat_title = get_chat_title(chat_id)
+    period_h = period_to_human(period)
+
+    logger.info(
+        "New task created via /add_task | id=%s | chat_id=%s | chat=%s | time=%s | period=%s | end_date=%s | text=%s",
+        task_id,
+        chat_id,
+        chat_title,
+        time_str,
+        period_h,
+        end_date_str,
+        short_text(message),
+    )
+
     await update.message.reply_text(
         f"✅ Задача добавлена.\n"
         f"ID: {task_id}\n"
@@ -960,6 +1094,11 @@ async def add_task_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 
 async def list_tasks_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    # Только личка + админ
+    if not is_admin_chat(update) or not check_admin(update):
+        await update.message.reply_text("Эта команда доступна только админу в личном чате с ботом.")
+        return
+
     save_chat_info(update.effective_chat)
 
     chat_id = update.effective_chat.id
@@ -989,6 +1128,11 @@ async def list_tasks_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def delete_task_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    # Только личка + админ
+    if not is_admin_chat(update) or not check_admin(update):
+        await update.message.reply_text("Эта команда доступна только админу в личном чате с ботом.")
+        return
+
     save_chat_info(update.effective_chat)
 
     if not context.args:
@@ -1017,31 +1161,31 @@ async def delete_task_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         await update.message.reply_text("Задача не найдена.")
 
 
-async def log_entities(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Команда для вывода информации о кастомных эмодзи."""
-    msg = update.message
-    if not msg or not msg.reply_to_message:
-        await msg.reply_text("Сделай /log_entities ответом на сообщение с кастомными эмодзи.")
-        return
-
-    target = msg.reply_to_message
-    entities = target.entities or target.caption_entities or []
-
-    if not entities:
-        await msg.reply_text("В этом сообщении нет кастомных эмодзи.")
-        return
-
-    result = []
-    for e in entities:
-        if e.type == "custom_emoji":
-            part = target.text[e.offset:e.offset + e.length]
-            result.append(f"Эмодзи: '{part}' → custom_emoji_id: {e.custom_emoji_id}")
-
-    if not result:
-        await msg.reply_text("Кастомных эмодзи не найдено.")
-        return
-
-    await msg.reply_text("\n".join(result))
+# async def log_entities(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+#     """Команда для вывода информации о кастомных эмодзи."""
+#     msg = update.message
+#     if not msg or not msg.reply_to_message:
+#         await msg.reply_text("Сделай /log_entities ответом на сообщение с кастомными эмодзи.")
+#         return
+#
+#     target = msg.reply_to_message
+#     entities = target.entities or target.caption_entities or []
+#
+#     if not entities:
+#         await msg.reply_text("В этом сообщении нет кастомных эмодзи.")
+#         return
+#
+#     result = []
+#     for e in entities:
+#         if e.type == "custom_emoji":
+#             part = target.text[e.offset:e.offset + e.length]
+#             result.append(f"Эмодзи: '{part}' → custom_emoji_id: {e.custom_emoji_id}")
+#
+#     if not result:
+#         await msg.reply_text("Кастомных эмодзи не найдено.")
+#         return
+#
+#     await msg.reply_text("\n".join(result))
 
 
 # ====================== MAIN ======================
@@ -1062,15 +1206,20 @@ def main() -> None:
         .build()
     )
 
-    # Команды
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("help", start))
+    logger.info("Бот запущен.")
 
-    # Текстовые команды для чатов
-    application.add_handler(CommandHandler("add_task", add_task_command))
-    application.add_handler(CommandHandler("list_tasks", list_tasks_command))
-    application.add_handler(CommandHandler("delete_task", delete_task_command))
-    application.add_handler(CommandHandler("log_entities", log_entities))
+    # Команды
+    # /start — доступен везде (и в чатах, и в личке)
+    application.add_handler(CommandHandler("start", start))
+
+    # /help — только в личке (админ увидит админку, обычный юзер просто текст)
+    application.add_handler(CommandHandler("help", start, filters=filters.ChatType.PRIVATE))
+
+    # Текстовые команды: только в ЛИЧКЕ, чаты их вообще не увидят
+    application.add_handler(CommandHandler("add_task", add_task_command, filters=filters.ChatType.PRIVATE))
+    application.add_handler(CommandHandler("list_tasks", list_tasks_command, filters=filters.ChatType.PRIVATE))
+    application.add_handler(CommandHandler("delete_task", delete_task_command, filters=filters.ChatType.PRIVATE))
+    # application.add_handler(CommandHandler("log_entities", log_entities, filters=filters.ChatType.PRIVATE))
 
     # Callback'и админки
     application.add_handler(CallbackQueryHandler(admin_callback, pattern=r"^admin:"))
@@ -1096,8 +1245,6 @@ def main() -> None:
     for row in rows:
         schedule_task_from_row(application, row)
 
-    logger.info("JobQueue: %r", application.job_queue)
-    logger.info("Бот запущен.")
     application.run_polling()
 
 
