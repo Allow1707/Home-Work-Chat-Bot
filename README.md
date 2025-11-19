@@ -1,10 +1,13 @@
 # Home-Work-Chat-Bot
 
+## Деплой
+
 * Установим Git и обновим компоненты системы
 ```bash
 sudo apt update
 sudo apt install git
 sudo apt install -y python3 python3-venv python3-pip
+sudo apt install -y screen
 ```
 
 * Проверяем версю Python:
@@ -47,7 +50,6 @@ Ctrl+O → Enter → Ctrl+X.
 
 * Чтобы бот не падал после выхода из сервера
 ```bash
-sudo apt install -y screen
 screen -S homework-bot
 cd ~/Home-Work-Chat-Bot
 source venv/bin/activate
@@ -58,4 +60,28 @@ python3 bot.py
 Вернуться:
 ```bash
 screen -r homework-bot
+```
+
+## Обновление
+
+* Заходим в папку проекта на сервере
+```bash
+cd ~/Home-Work-Chat-Bot
+```
+
+* Тянем свежий код из GitHub
+```bash
+git pull
+```
+
+* Обновляем зависимости
+```bash
+source venv/bin/activate
+pip install -r requirements.txt
+```
+
+* Перезапускаем бота
+```bash
+screen -r homework-bot
+python3 bot.py
 ```
